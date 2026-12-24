@@ -13,8 +13,9 @@ use crate::frameworks::core_foundation::cf_data::CFDataRef;
 use crate::frameworks::core_foundation::cf_dictionary::CFDictionaryRef;
 use crate::frameworks::core_foundation::cf_string::CFStringRef;
 use crate::frameworks::core_foundation::CFTypeRef;
-use crate::mem::{ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr};
-use crate::objc::nil;
+use crate::frameworks::foundation::{ns_string, NSUInteger};
+use crate::mem::{ConstVoidPtr, MutPtr, MutVoidPtr};
+use crate::objc::{id, msg, msg_class, nil};
 use crate::Environment;
 
 // =========================================================================
@@ -63,39 +64,244 @@ pub const kSecTrustResultOtherError: SecTrustResultType = 7;
 // MARK: - SecItem (Keychain)
 // =========================================================================
 
+/// Identifying attributes of a generic-password keychain item. For stored
+/// items a `None` field means the attribute was never set. For queries a
+/// `None` field means "match anything".
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ItemKey {
+    class: Option<String>,
+    service: Option<String>,
+    account: Option<String>,
+    generic: Option<String>,
+}
+
+struct KeychainItem {
+    key: ItemKey,
+    data: Vec<u8>,
+}
+
+/// In-memory keychain. Games such as Pixel Gun 3D keep purchase and currency
+/// values in the keychain (through `SecItemAdd`/`SecItemCopyMatching`) and read
+/// them straight back, so the items have to round-trip for the lifetime of the
+/// process. They are not persisted across launches.
+#[derive(Default)]
+pub struct State {
+    items: Vec<KeychainItem>,
+}
+
+fn dict_get(env: &mut Environment, dict: CFDictionaryRef, key: &'static str) -> id {
+    if dict == nil {
+        return nil;
+    }
+    let key_obj = ns_string::get_static_str(env, key);
+    msg![env; dict objectForKey:key_obj]
+}
+
+fn is_kind_of(env: &mut Environment, obj: id, class_name: &str) -> bool {
+    if obj == nil {
+        return false;
+    }
+    match env.objc.try_get_known_class(class_name, &mut env.mem) {
+        Some(class) => {
+            let res: bool = msg![env; obj isKindOfClass:class];
+            res
+        }
+        None => false,
+    }
+}
+
+fn data_bytes(env: &mut Environment, data: id) -> Vec<u8> {
+    let length: NSUInteger = msg![env; data length];
+    if length == 0 {
+        return Vec::new();
+    }
+    let ptr: ConstVoidPtr = msg![env; data bytes];
+    env.mem.bytes_at(ptr.cast(), length).to_vec()
+}
+
+/// Reads a string-like attribute. `kSecAttrGeneric` is `NSData` in the real
+/// API while the others are strings; both are reduced to a `String` so they
+/// can be compared.
+fn attr_string(env: &mut Environment, dict: CFDictionaryRef, key: &'static str) -> Option<String> {
+    let value = dict_get(env, dict, key);
+    if value == nil {
+        None
+    } else if is_kind_of(env, value, "NSString") {
+        Some(ns_string::to_rust_string(env, value).into_owned())
+    } else if is_kind_of(env, value, "NSData") {
+        Some(String::from_utf8_lossy(&data_bytes(env, value)).into_owned())
+    } else {
+        None
+    }
+}
+
+fn dict_flag(env: &mut Environment, dict: CFDictionaryRef, key: &'static str) -> bool {
+    let value = dict_get(env, dict, key);
+    if value == nil {
+        return false;
+    }
+    let flag: bool = msg![env; value boolValue];
+    flag
+}
+
+fn item_key_from_dict(env: &mut Environment, dict: CFDictionaryRef) -> ItemKey {
+    ItemKey {
+        class: attr_string(env, dict, "kSecClass"),
+        service: attr_string(env, dict, "kSecAttrService"),
+        account: attr_string(env, dict, "kSecAttrAccount"),
+        generic: attr_string(env, dict, "kSecAttrGeneric"),
+    }
+}
+
+fn field_matches(item: &Option<String>, query: &Option<String>) -> bool {
+    query.is_none() || item == query
+}
+
+fn key_matches(item: &ItemKey, query: &ItemKey) -> bool {
+    field_matches(&item.class, &query.class)
+        && field_matches(&item.service, &query.service)
+        && field_matches(&item.account, &query.account)
+        && field_matches(&item.generic, &query.generic)
+}
+
 fn SecItemCopyMatching(
     env: &mut Environment,
-    _query: CFDictionaryRef,
+    query: CFDictionaryRef,
     result: MutPtr<CFTypeRef>,
 ) -> OSStatus {
-    log_dbg!("SecItemCopyMatching — returning errSecItemNotFound");
     if !result.is_null() {
         env.mem.write(result, nil);
     }
-    ERR_SEC_ITEM_NOT_FOUND
+    if query == nil {
+        return ERR_SEC_PARAM;
+    }
+    let wanted = item_key_from_dict(env, query);
+    let want_data = dict_flag(env, query, "kSecReturnData");
+    let want_other = dict_flag(env, query, "kSecReturnAttributes")
+        || dict_flag(env, query, "kSecReturnRef")
+        || dict_flag(env, query, "kSecReturnPersistentRef");
+    let found: Option<Vec<u8>> = env
+        .framework_state
+        .security
+        .items
+        .iter()
+        .find(|item| key_matches(&item.key, &wanted))
+        .map(|item| item.data.clone());
+    let Some(data) = found else {
+        log_dbg!("SecItemCopyMatching: no match, returning errSecItemNotFound");
+        return ERR_SEC_ITEM_NOT_FOUND;
+    };
+    if want_data {
+        if !result.is_null() {
+            let guest_bytes = env.mem.alloc_and_write_cstr(&data);
+            let bytes_ptr: ConstVoidPtr = guest_bytes.cast_const().cast();
+            let length: NSUInteger = data.len() as NSUInteger;
+            let ns_data: id = msg_class![env; NSData alloc];
+            let ns_data: id = msg![env; ns_data initWithBytes:bytes_ptr length:length];
+            let guest_void: MutVoidPtr = guest_bytes.cast();
+            env.mem.free(guest_void);
+            // Follows the Copy rule: the caller owns (and releases) this.
+            env.mem.write(result, ns_data);
+        }
+        ERR_SEC_SUCCESS
+    } else if want_other {
+        // Attribute/reference dictionaries aren't modelled.
+        ERR_SEC_ITEM_NOT_FOUND
+    } else {
+        ERR_SEC_SUCCESS
+    }
 }
 
 fn SecItemAdd(
-    _env: &mut Environment,
-    _attributes: CFDictionaryRef,
-    _result: MutPtr<CFTypeRef>,
+    env: &mut Environment,
+    attributes: CFDictionaryRef,
+    result: MutPtr<CFTypeRef>,
 ) -> OSStatus {
-    log_dbg!("SecItemAdd — returning errSecSuccess (stub)");
+    if !result.is_null() {
+        env.mem.write(result, nil);
+    }
+    if attributes == nil {
+        return ERR_SEC_PARAM;
+    }
+    let key = item_key_from_dict(env, attributes);
+    let value = dict_get(env, attributes, "kSecValueData");
+    let data = if is_kind_of(env, value, "NSData") {
+        data_bytes(env, value)
+    } else if is_kind_of(env, value, "NSString") {
+        ns_string::to_rust_string(env, value).as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let items = &mut env.framework_state.security.items;
+    // Like the real keychain, a generic password is unique by class, service
+    // and account (`kSecAttrGeneric` is not part of the primary key).
+    if items.iter().any(|item| {
+        item.key.class == key.class
+            && item.key.service == key.service
+            && item.key.account == key.account
+    }) {
+        log_dbg!("SecItemAdd: duplicate item");
+        return ERR_SEC_DUPLICATE_ITEM;
+    }
+    items.push(KeychainItem { key, data });
     ERR_SEC_SUCCESS
 }
 
-fn SecItemDelete(_env: &mut Environment, _query: CFDictionaryRef) -> OSStatus {
-    log_dbg!("SecItemDelete — returning errSecItemNotFound");
-    ERR_SEC_ITEM_NOT_FOUND
+fn SecItemDelete(env: &mut Environment, query: CFDictionaryRef) -> OSStatus {
+    if query == nil {
+        return ERR_SEC_PARAM;
+    }
+    let wanted = item_key_from_dict(env, query);
+    let items = &mut env.framework_state.security.items;
+    let before = items.len();
+    items.retain(|item| !key_matches(&item.key, &wanted));
+    if items.len() == before {
+        ERR_SEC_ITEM_NOT_FOUND
+    } else {
+        ERR_SEC_SUCCESS
+    }
 }
 
 fn SecItemUpdate(
-    _env: &mut Environment,
-    _query: CFDictionaryRef,
-    _attributes_to_update: CFDictionaryRef,
+    env: &mut Environment,
+    query: CFDictionaryRef,
+    attributes_to_update: CFDictionaryRef,
 ) -> OSStatus {
-    log_dbg!("SecItemUpdate — returning errSecItemNotFound");
-    ERR_SEC_ITEM_NOT_FOUND
+    if query == nil || attributes_to_update == nil {
+        return ERR_SEC_PARAM;
+    }
+    let wanted = item_key_from_dict(env, query);
+    let new_key = item_key_from_dict(env, attributes_to_update);
+    let value = dict_get(env, attributes_to_update, "kSecValueData");
+    let new_data = if is_kind_of(env, value, "NSData") {
+        Some(data_bytes(env, value))
+    } else {
+        None
+    };
+    let mut updated = false;
+    for item in env.framework_state.security.items.iter_mut() {
+        if !key_matches(&item.key, &wanted) {
+            continue;
+        }
+        if new_key.service.is_some() {
+            item.key.service = new_key.service.clone();
+        }
+        if new_key.account.is_some() {
+            item.key.account = new_key.account.clone();
+        }
+        if new_key.generic.is_some() {
+            item.key.generic = new_key.generic.clone();
+        }
+        if let Some(data) = &new_data {
+            item.data = data.clone();
+        }
+        updated = true;
+    }
+    if updated {
+        ERR_SEC_SUCCESS
+    } else {
+        ERR_SEC_ITEM_NOT_FOUND
+    }
 }
 
 // =========================================================================
@@ -1009,154 +1215,7 @@ pub const CONSTANTS: ConstantExports = &[
 // MARK: - FUNCTIONS
 // =========================================================================
 
-// =========================================================================
-// MARK: - SecureTransport (SSL)
-// =========================================================================
-//
-// XCom and other games import the SecureTransport C API directly. touchHLE
-// has no TLS implementation, so these entry points provide a valid opaque
-// context and fail connections fast instead of leaving callers stuck in a
-// handshake that can never complete.
-
-type SSLContextRef = MutVoidPtr;
-const ERR_SSL_CLOSED_ABORT: OSStatus = -9806;
-
-fn SSLCreateContext(
-    env: &mut Environment,
-    _alloc: CFTypeRef,
-    _protocol_side: i32,
-    _connection_type: i32,
-) -> SSLContextRef {
-    env.mem.alloc(4).cast()
-}
-
-fn SSLSetIOFuncs(
-    _env: &mut Environment,
-    _ctx: SSLContextRef,
-    _read: MutVoidPtr,
-    _write: MutVoidPtr,
-) -> OSStatus {
-    0
-}
-fn SSLSetConnection(_env: &mut Environment, _ctx: SSLContextRef, _conn: MutVoidPtr) -> OSStatus {
-    0
-}
-fn SSLSetPeerDomainName(
-    _env: &mut Environment,
-    _ctx: SSLContextRef,
-    _name: ConstVoidPtr,
-    _len: GuestUSize,
-) -> OSStatus {
-    0
-}
-fn SSLSetSessionOption(
-    _env: &mut Environment,
-    _ctx: SSLContextRef,
-    _option: i32,
-    _value: bool,
-) -> OSStatus {
-    0
-}
-fn SSLSetProtocolVersionMin(_env: &mut Environment, _ctx: SSLContextRef, _v: i32) -> OSStatus {
-    0
-}
-fn SSLSetProtocolVersionMax(_env: &mut Environment, _ctx: SSLContextRef, _v: i32) -> OSStatus {
-    0
-}
-fn SSLHandshake(_env: &mut Environment, _ctx: SSLContextRef) -> OSStatus {
-    ERR_SSL_CLOSED_ABORT
-}
-fn SSLRead(
-    env: &mut Environment,
-    _ctx: SSLContextRef,
-    _buf: MutVoidPtr,
-    _len: GuestUSize,
-    processed: MutPtr<GuestUSize>,
-) -> OSStatus {
-    if !processed.is_null() {
-        env.mem.write(processed, 0);
-    }
-    ERR_SSL_CLOSED_ABORT
-}
-fn SSLWrite(
-    env: &mut Environment,
-    _ctx: SSLContextRef,
-    _buf: ConstVoidPtr,
-    _len: GuestUSize,
-    processed: MutPtr<GuestUSize>,
-) -> OSStatus {
-    if !processed.is_null() {
-        env.mem.write(processed, 0);
-    }
-    ERR_SSL_CLOSED_ABORT
-}
-fn SSLGetBufferedReadSize(
-    env: &mut Environment,
-    _ctx: SSLContextRef,
-    size: MutPtr<GuestUSize>,
-) -> OSStatus {
-    if !size.is_null() {
-        env.mem.write(size, 0);
-    }
-    0
-}
-fn SSLGetSessionState(env: &mut Environment, _ctx: SSLContextRef, state: MutPtr<i32>) -> OSStatus {
-    if !state.is_null() {
-        env.mem.write(state, 0);
-    }
-    0
-}
-fn SSLGetNegotiatedCipher(
-    env: &mut Environment,
-    _ctx: SSLContextRef,
-    cipher: MutPtr<u32>,
-) -> OSStatus {
-    if !cipher.is_null() {
-        env.mem.write(cipher, 0);
-    }
-    0
-}
-fn SSLGetNegotiatedProtocolVersion(
-    env: &mut Environment,
-    _ctx: SSLContextRef,
-    version: MutPtr<i32>,
-) -> OSStatus {
-    if !version.is_null() {
-        env.mem.write(version, 0);
-    }
-    0
-}
-fn SSLCopyPeerTrust(
-    env: &mut Environment,
-    _ctx: SSLContextRef,
-    trust: MutPtr<CFTypeRef>,
-) -> OSStatus {
-    if !trust.is_null() {
-        env.mem.write(trust, nil);
-    }
-    ERR_SEC_PARAM
-}
-fn SSLClose(_env: &mut Environment, _ctx: SSLContextRef) -> OSStatus {
-    0
-}
-
 pub const FUNCTIONS: FunctionExports = &[
-    export_c_func!(SSLCreateContext(_, _, _)),
-    export_c_func!(SSLSetIOFuncs(_, _, _)),
-    export_c_func!(SSLSetConnection(_, _)),
-    export_c_func!(SSLSetPeerDomainName(_, _, _)),
-    export_c_func!(SSLSetSessionOption(_, _, _)),
-    export_c_func!(SSLSetProtocolVersionMin(_, _)),
-    export_c_func!(SSLSetProtocolVersionMax(_, _)),
-    export_c_func!(SSLHandshake(_)),
-    export_c_func!(SSLRead(_, _, _, _)),
-    export_c_func!(SSLWrite(_, _, _, _)),
-    export_c_func!(SSLGetBufferedReadSize(_, _)),
-    export_c_func!(SSLGetSessionState(_, _)),
-    export_c_func!(SSLGetNegotiatedCipher(_, _)),
-    export_c_func!(SSLGetNegotiatedProtocolVersion(_, _)),
-    export_c_func!(SSLCopyPeerTrust(_, _)),
-    export_c_func!(SSLClose(_)),
     // SecItem
     export_c_func!(SecItemCopyMatching(_, _)),
     export_c_func!(SecItemAdd(_, _)),
