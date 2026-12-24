@@ -105,6 +105,7 @@ pub struct State {
     openal: openal::State,
     opengles: opengles::State,
     replay_kit: replay_kit::State,
+    security: security::State,
     uikit: uikit::State,
     watch_connectivity: watch_connectivity::State,
 }
