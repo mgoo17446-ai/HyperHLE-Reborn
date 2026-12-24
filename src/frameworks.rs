@@ -29,10 +29,12 @@ pub mod address_book_ui;
 pub mod assets_library;
 pub mod audio_toolbox;
 pub mod avfoundation;
+pub mod calculate;
 pub mod captive_network;
 pub mod carbon_core;
 pub mod cf_http_message;
 pub mod cf_network;
+pub mod cloud_kit;
 pub mod common_crypto;
 pub mod core_animation;
 pub mod core_audio;
@@ -45,6 +47,7 @@ pub mod core_image;
 pub mod core_location;
 pub mod core_media;
 pub mod core_motion;
+pub mod core_surface;
 pub mod core_telephony;
 pub mod core_text;
 pub mod core_video;
@@ -80,6 +83,7 @@ pub mod store_kit;
 pub mod system_configuration;
 pub mod tw_tweet_compose_view_controller;
 pub mod uikit;
+pub mod user_notifications;
 pub mod video_toolbox;
 pub mod watch_connectivity;
 pub mod web_kit;
@@ -92,6 +96,7 @@ pub struct State {
     avfoundation: avfoundation::State,
     core_animation: core_animation::State,
     core_foundation: core_foundation::State,
+    core_surface: core_surface::State,
     foundation: foundation::State,
     pub game_kit: game_kit::State,
     pub store_kit: store_kit::State,
@@ -100,7 +105,6 @@ pub struct State {
     openal: openal::State,
     opengles: opengles::State,
     replay_kit: replay_kit::State,
-    security: security::State,
     uikit: uikit::State,
     watch_connectivity: watch_connectivity::State,
 }
