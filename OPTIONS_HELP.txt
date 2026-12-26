@@ -473,6 +473,10 @@ Other options:
     --no-print-fps
         Separately log FPS to the console once per second.
 
+    --force-60-fps
+        Run CADisplayLink-driven apps at 60 FPS even if they ask for fewer.
+        Some games may run too fast with this.
+
     --fps-limit=...
         Modify or disable the framerate (FPS) limit.
 

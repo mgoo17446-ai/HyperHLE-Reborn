@@ -427,3 +427,6 @@ fi.twomenandadog.zombiecatchers: --ignore-main-runloop-stop --device-family=ipho
 
 # GoreBox's iOS port forwards syscall() from its embedded Android libraries.
 local.gorebox.ios6: --linux-arm-syscalls
+
+# Pixel Gun 3D 3.7/3.8: Unity asks CADisplayLink for 30fps; run it at 60.
+zombiegun3d: --force-60-fps
