@@ -368,6 +368,9 @@ pub struct Options {
     /// Disable to clear freed memory immediately for debugging.
     pub zero_memory_on_alloc: bool,
     pub force_composition: bool,
+    /// `--force-60-fps`: run every `CADisplayLink` at the full 60Hz, ignoring
+    /// the app's requested `frameInterval` (Unity games ask for 30fps).
+    pub force_60_fps: bool,
     /// See [PresentMode]. Can also be set with the `TOUCHHLE_PRESENT_MODE`
     /// environment variable (the option takes precedence).
     pub present_mode: PresentMode,
@@ -627,6 +630,7 @@ impl Default for Options {
             memory_limit_mb: None,
             zero_memory_on_alloc: true,
             force_composition: false,
+            force_60_fps: false,
             present_mode: std::env::var("TOUCHHLE_PRESENT_MODE")
                 .ok()
                 .and_then(|value| PresentMode::from_short_name(value.trim()).ok())
@@ -963,6 +967,8 @@ impl Options {
             self.zero_memory_on_alloc = false;
         } else if let Some(value) = arg.strip_prefix("--memory-limit=") {
             self.memory_limit_mb = parse_memory_limit_mb(value)?;
+        } else if arg == "--force-60-fps" {
+            self.force_60_fps = true;
         } else if arg == "--force-composition" {
             self.force_composition = true;
         } else if arg == "--no-force-composition" {
