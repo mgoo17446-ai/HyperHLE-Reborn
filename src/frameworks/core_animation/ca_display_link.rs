@@ -130,7 +130,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("[(CADisplayLink*){:?} setFrameInterval:{}]", this, frameInterval);
     // Apple docs state the value must be >= 1; clamp to keep guests alive
     // rather than raising NSInvalidArgumentException.
-    let safe_interval = frameInterval.max(1);
+    let safe_interval = if env.options.force_60_fps {
+        1
+    } else {
+        frameInterval.max(1)
+    };
     if crate::env_flag_cached!("TOUCHHLE_FRAME_TIMES") {
         use std::sync::atomic::{AtomicU32, Ordering};
         static REPORTED: AtomicU32 = AtomicU32::new(0);
