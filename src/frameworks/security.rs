@@ -14,6 +14,7 @@ use crate::frameworks::core_foundation::cf_dictionary::CFDictionaryRef;
 use crate::frameworks::core_foundation::cf_string::CFStringRef;
 use crate::frameworks::core_foundation::CFTypeRef;
 use crate::frameworks::foundation::{ns_string, NSUInteger};
+use crate::fs::GuestPathBuf;
 use crate::mem::{ConstVoidPtr, MutPtr, MutVoidPtr};
 use crate::objc::{id, msg, msg_class, nil};
 use crate::Environment;
@@ -80,13 +81,108 @@ struct KeychainItem {
     data: Vec<u8>,
 }
 
-/// In-memory keychain. Games such as Pixel Gun 3D keep purchase and currency
+/// Keychain contents, saved in the app's sandbox after every change. Games such as Pixel Gun 3D keep purchase and currency
 /// values in the keychain (through `SecItemAdd`/`SecItemCopyMatching`) and read
 /// them straight back, so the items have to round-trip for the lifetime of the
-/// process. They are not persisted across launches.
+/// process and across launches.
 #[derive(Default)]
 pub struct State {
     items: Vec<KeychainItem>,
+    /// Whether the saved keychain has been read yet.
+    loaded: bool,
+}
+
+const KEYCHAIN_MAGIC: &[u8] = b"HKC1";
+/// Length marker for an attribute that was never set.
+const NO_VALUE: u32 = u32::MAX;
+
+fn keychain_directory(env: &Environment) -> GuestPathBuf {
+    env.fs.home_directory().join("Library").join("Preferences")
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn serialize_items(items: &[KeychainItem]) -> Vec<u8> {
+    let mut out = KEYCHAIN_MAGIC.to_vec();
+    for item in items {
+        let key = &item.key;
+        for field in [&key.class, &key.service, &key.account, &key.generic] {
+            match field {
+                Some(value) => put_bytes(&mut out, value.as_bytes()),
+                None => out.extend_from_slice(&NO_VALUE.to_le_bytes()),
+            }
+        }
+        put_bytes(&mut out, &item.data);
+    }
+    out
+}
+
+fn take_u32(input: &mut &[u8]) -> Option<u32> {
+    let bytes = input.get(..4)?;
+    let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    *input = &input[4..];
+    Some(value)
+}
+
+fn take_bytes(input: &mut &[u8], length: u32) -> Option<Vec<u8>> {
+    let bytes = input.get(..length as usize)?.to_vec();
+    *input = &input[length as usize..];
+    Some(bytes)
+}
+
+fn take_field(input: &mut &[u8]) -> Option<Option<String>> {
+    let length = take_u32(input)?;
+    if length == NO_VALUE {
+        return Some(None);
+    }
+    let bytes = take_bytes(input, length)?;
+    Some(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Returns `None` if the file is damaged or from an unknown format.
+fn deserialize_items(input: &[u8]) -> Option<Vec<KeychainItem>> {
+    let mut input = input.strip_prefix(KEYCHAIN_MAGIC)?;
+    let mut items = Vec::new();
+    while !input.is_empty() {
+        let key = ItemKey {
+            class: take_field(&mut input)?,
+            service: take_field(&mut input)?,
+            account: take_field(&mut input)?,
+            generic: take_field(&mut input)?,
+        };
+        let length = take_u32(&mut input)?;
+        let data = take_bytes(&mut input, length)?;
+        items.push(KeychainItem { key, data });
+    }
+    Some(items)
+}
+
+fn load_keychain(env: &mut Environment) {
+    if env.framework_state.security.loaded {
+        return;
+    }
+    env.framework_state.security.loaded = true;
+    let path = keychain_directory(env).join("hyperhle_keychain.bin");
+    let Ok(bytes) = env.fs.read(&path) else {
+        return;
+    };
+    match deserialize_items(&bytes) {
+        Some(items) => env.framework_state.security.items = items,
+        None => log!("Warning: saved keychain is damaged, starting with an empty one"),
+    }
+}
+
+fn save_keychain(env: &mut Environment) {
+    let directory = keychain_directory(env);
+    _ = env.fs.create_dir_all(directory.clone());
+    let path = directory.join("hyperhle_keychain.bin");
+    let bytes = serialize_items(&env.framework_state.security.items);
+    if env.fs.write(&path, &bytes).is_err() {
+        log!("Warning: could not save the keychain");
+    }
 }
 
 fn dict_get(env: &mut Environment, dict: CFDictionaryRef, key: &'static str) -> id {
@@ -175,6 +271,7 @@ fn SecItemCopyMatching(
     if query == nil {
         return ERR_SEC_PARAM;
     }
+    load_keychain(env);
     let wanted = item_key_from_dict(env, query);
     let want_data = dict_flag(env, query, "kSecReturnData");
     let want_other = dict_flag(env, query, "kSecReturnAttributes")
@@ -223,6 +320,7 @@ fn SecItemAdd(
     if attributes == nil {
         return ERR_SEC_PARAM;
     }
+    load_keychain(env);
     let key = item_key_from_dict(env, attributes);
     let value = dict_get(env, attributes, "kSecValueData");
     let data = if is_kind_of(env, value, "NSData") {
@@ -244,6 +342,7 @@ fn SecItemAdd(
         return ERR_SEC_DUPLICATE_ITEM;
     }
     items.push(KeychainItem { key, data });
+    save_keychain(env);
     ERR_SEC_SUCCESS
 }
 
@@ -251,6 +350,7 @@ fn SecItemDelete(env: &mut Environment, query: CFDictionaryRef) -> OSStatus {
     if query == nil {
         return ERR_SEC_PARAM;
     }
+    load_keychain(env);
     let wanted = item_key_from_dict(env, query);
     let items = &mut env.framework_state.security.items;
     let before = items.len();
@@ -258,6 +358,7 @@ fn SecItemDelete(env: &mut Environment, query: CFDictionaryRef) -> OSStatus {
     if items.len() == before {
         ERR_SEC_ITEM_NOT_FOUND
     } else {
+        save_keychain(env);
         ERR_SEC_SUCCESS
     }
 }
@@ -270,6 +371,7 @@ fn SecItemUpdate(
     if query == nil || attributes_to_update == nil {
         return ERR_SEC_PARAM;
     }
+    load_keychain(env);
     let wanted = item_key_from_dict(env, query);
     let new_key = item_key_from_dict(env, attributes_to_update);
     let value = dict_get(env, attributes_to_update, "kSecValueData");
@@ -298,6 +400,7 @@ fn SecItemUpdate(
         updated = true;
     }
     if updated {
+        save_keychain(env);
         ERR_SEC_SUCCESS
     } else {
         ERR_SEC_ITEM_NOT_FOUND
