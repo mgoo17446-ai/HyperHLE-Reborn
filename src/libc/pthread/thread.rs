@@ -5,7 +5,7 @@
  */
 //! Threads.
 
-use crate::abi::GuestFunction;
+use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
 use crate::libc::errno::{set_errno, EDEADLK, EINVAL, ESRCH};
 use crate::mem::{
@@ -66,6 +66,10 @@ const DEFAULT_ATTR: pthread_attr_t = pthread_attr_t {
 pub struct OpaqueThread {
     /// Magic number (must be [MAGIC_THREAD])
     magic: u32,
+    /// Darwin's `__cleanup_stack`. `pthread_cleanup_push` is a macro that
+    /// links a record on the guest stack into this field, so it has to exist
+    /// (and start out NULL) at offset 4.
+    cleanup_stack: u32,
 }
 unsafe impl SafeRead for OpaqueThread {}
 
@@ -367,6 +371,7 @@ pub fn pthread_create(
 
     let opaque = env.mem.alloc_and_write(OpaqueThread {
         magic: MAGIC_THREAD,
+        cleanup_stack: 0,
     });
     env.mem.write(thread, opaque);
 
@@ -465,6 +470,7 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
         State::get(env).main_thread_object_created = true;
         let opaque = env.mem.alloc_and_write(OpaqueThread {
             magic: MAGIC_THREAD,
+            cleanup_stack: 0,
         });
         assert!(!State::get(env).threads.contains_key(&opaque));
         State::get(env)
@@ -491,6 +497,7 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
     // like a pthread_self()-created thread object.
     let opaque = env.mem.alloc_and_write(OpaqueThread {
         magic: MAGIC_THREAD,
+        cleanup_stack: 0,
     });
     assert!(!State::get(env).threads.contains_key(&opaque));
     State::get(env)
@@ -503,6 +510,31 @@ pub fn pthread_self(env: &mut Environment) -> pthread_t {
         opaque
     );
     opaque
+}
+
+/// Pop and run the handlers registered with `pthread_cleanup_push`, newest
+/// first. Mono's garbage collector relies on this to unregister a thread that
+/// leaves through `pthread_exit`; otherwise every later collection tries to
+/// suspend the dead thread and aborts with "thread_suspend failed".
+fn run_cleanup_handlers(env: &mut Environment) {
+    let thread = pthread_self(env);
+    let head: MutPtr<u32> = Ptr::from_bits(thread.to_bits() + 4);
+    loop {
+        let record = env.mem.read(head);
+        if record == 0 {
+            break;
+        }
+        // struct { void (*routine)(void *); void *arg; record *next; }
+        let routine: u32 = env.mem.read(ConstPtr::<u32>::from_bits(record));
+        let arg: u32 = env.mem.read(ConstPtr::<u32>::from_bits(record + 4));
+        let next: u32 = env.mem.read(ConstPtr::<u32>::from_bits(record + 8));
+        env.mem.write(head, next);
+        if routine != 0 {
+            let routine = GuestFunction::from_addr_with_thumb_bit(routine);
+            let arg: MutVoidPtr = Ptr::from_bits(arg);
+            let _: () = routine.call_from_host(env, (arg,));
+        }
+    }
 }
 
 pub fn pthread_exit(env: &mut Environment, retval: MutVoidPtr) {
@@ -521,6 +553,7 @@ pub fn pthread_exit(env: &mut Environment, retval: MutVoidPtr) {
     // returns normally.
     //
     env.note_pthread_exit(retval);
+    run_cleanup_handlers(env);
     let thread_exit = env.dyld.thread_exit_routine();
 
     let regs = env.cpu.regs_mut();
@@ -727,6 +760,7 @@ fn _pthread_from_mach_thread_np(env: &mut Environment, port: mach_port_t) -> pth
     }
     let opaque = env.mem.alloc_and_write(OpaqueThread {
         magic: MAGIC_THREAD,
+        cleanup_stack: 0,
     });
     State::get(env)
         .threads
