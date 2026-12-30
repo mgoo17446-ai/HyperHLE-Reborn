@@ -1,10 +1,10 @@
-name: Build HyperHLE
+name: Build PixlHLE
 
 on:
   workflow_dispatch:
     inputs:
-      publish_hyperhle_release:
-        description: Publish a HyperHLE release (after all builds succeed)
+      publish_pixlhle_release:
+        description: Publish a PixlHLE release (after all builds succeed)
         type: boolean
         default: false
   push:
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   build-linux:
-    needs: [check-hyperhle-release]
+    needs: [check-pixlhle-release]
     if: ${{ !cancelled() }}
     # Keep the Linux bundle runnable on the Ubuntu 24.04 LTS glibc.
     runs-on: ubuntu-24.04
@@ -37,8 +37,8 @@ jobs:
       # Fat LTO with one codegen unit is mostly single-threaded and doubles the
       # build time. Use it only for builds that become a GitHub release; every
       # other run (pull requests, ordinary trunk pushes) uses thin LTO.
-      CARGO_PROFILE_RELEASE_LTO: ${{ (needs.check-hyperhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && 'fat' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (needs.check-hyperhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && '1' || '16' }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ (needs.check-pixlhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (needs.check-pixlhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && '1' || '16' }}
       # The C/C++ libraries (dynarmic, SDL2, OpenAL Soft, libxml2) live in path
       # crates, which rust-cache does not keep, so CMake rebuilt them from
       # scratch on every run. sccache caches their objects by content instead.
@@ -55,7 +55,7 @@ jobs:
       CFLAGS: -std=gnu17
 
     steps:
-      - name: Checkout HyperHLE
+      - name: Checkout PixlHLE
         uses: actions/checkout@main
         with:
           ref: ${{ github.sha }}
@@ -177,15 +177,87 @@ jobs:
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
       - name: Create bundle
-        run: cd dev-scripts && ./make-linux-bundle.sh ../target/release/HyperHLE && mv HyperHLE_linux_bundle/ ..
+        run: cd dev-scripts && ./make-linux-bundle.sh ../target/release/HyperHLE && mv HyperHLE_linux_bundle/ ../PixlHLE_linux_bundle && mv ../PixlHLE_linux_bundle/HyperHLE ../PixlHLE_linux_bundle/PixlHLE
 
       - uses: actions/upload-artifact@main
         with:
-          name: HyperHLE_Linux_x86_64
-          path: HyperHLE_linux_bundle/
+          name: PixlHLE_Linux_x86_64
+          path: PixlHLE_linux_bundle/
+
+  build-windows:
+    needs: [check-pixlhle-release]
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ (needs.check-pixlhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (needs.check-pixlhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && '1' || '16' }}
+
+    steps:
+      - name: Checkout PixlHLE
+        uses: actions/checkout@main
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install the Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@master
+        with:
+          save-if: ${{ github.ref == 'refs/heads/trunk' && env.CARGO_PROFILE_RELEASE_LTO != 'fat' }}
+
+      - name: Try to get cached copy of Boost
+        id: cache-boost
+        uses: actions/cache@main
+        with:
+          path: vendor/boost
+          key: boost_1_81_0_windows
+
+      - if: ${{ steps.cache-boost.outputs.cache-hit != 'true' }}
+        name: Download and extract Boost
+        shell: bash
+        run: |
+          curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o boost_1_81_0.7z "https://archives.boost.io/release/1.81.0/source/boost_1_81_0.7z"
+          7z x -ovendor boost_1_81_0.7z > /dev/null
+          mv vendor/boost_1_81_0 vendor/boost
+
+      - name: Setup CMake
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.29.0"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee build.log || {
+            bash dev-scripts/ci-annotate-build.sh build.log || true
+            exit 1
+          }
+
+      - name: Create bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dev-scripts
+          bash make-windows-bundle.sh ../target/release/HyperHLE.exe
+          mv HyperHLE_windows_bundle ../PixlHLE_windows_bundle
+          mv ../PixlHLE_windows_bundle/HyperHLE.exe ../PixlHLE_windows_bundle/PixlHLE.exe
+
+      - uses: actions/upload-artifact@main
+        with:
+          name: PixlHLE_Windows_x86_64
+          path: PixlHLE_windows_bundle/
 
   build-android:
-    needs: [check-hyperhle-release]
+    needs: [check-pixlhle-release]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -195,8 +267,8 @@ jobs:
       # Fat LTO with one codegen unit is mostly single-threaded and doubles the
       # build time. Use it only for builds that become a GitHub release; every
       # other run (pull requests, ordinary trunk pushes) uses thin LTO.
-      CARGO_PROFILE_RELEASE_LTO: ${{ (needs.check-hyperhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && 'fat' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (needs.check-hyperhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && '1' || '16' }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ (needs.check-pixlhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (needs.check-pixlhle-release.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/')) && '1' || '16' }}
       # The C/C++ libraries (dynarmic, SDL2, OpenAL Soft, libxml2) live in path
       # crates, which rust-cache does not keep, so CMake rebuilt them from
       # scratch on every run. sccache caches their objects by content instead.
@@ -210,7 +282,7 @@ jobs:
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
 
     steps:  
-    - name: Checkout HyperHLE
+    - name: Checkout PixlHLE
       uses: actions/checkout@main
       with:
         ref: ${{ github.sha }}
@@ -395,7 +467,7 @@ jobs:
           grep -nE 'NDK|ndk|error:|FAILED' build.log | tail -40 || true
           exit 1
         }
-        mv app/build/outputs/apk/release/HyperHLE-Reborn-release.apk ../HyperHLE-Reborn.apk  
+        mv app/build/outputs/apk/release/HyperHLE-Reborn-release.apk ../PixlHLE.apk  
       env:  
         HYPERHLE_KEYSTORE_B64: ${{ secrets.HYPERHLE_KEYSTORE_B64 }}
         HYPERHLE_KEYSTORE_PASSWORD: ${{ secrets.HYPERHLE_KEYSTORE_PASSWORD }}
@@ -428,12 +500,12 @@ jobs:
           --v2-signing-enabled true \
           --v3-signing-enabled true \
           --lineage "$LIN_TMP" \
-          HyperHLE-Reborn.apk
+          PixlHLE.apk
 
     - uses: actions/upload-artifact@main
       with:  
-        name: HyperHLE_Android_AArch64  
-        path: HyperHLE-Reborn.apk
+        name: PixlHLE_Android_AArch64  
+        path: PixlHLE.apk
 
     - name: Save Rust build artifacts
       if: github.ref == 'refs/heads/trunk' && env.CARGO_PROFILE_RELEASE_LTO != 'fat' && steps.cargo-cache.outputs.cache-hit != 'true'
@@ -466,29 +538,31 @@ jobs:
         short_sha="$(git rev-parse --short=7 HEAD)"
         notes_file="$(mktemp)"
         {
-          printf 'HyperHLE trunk (%s)\n\n## Changelog\n\n' "$short_sha"
+          printf 'PixlHLE trunk (%s)\n\n## Changelog\n\n' "$short_sha"
           git log -n 6 --format='- `%h` **%an**: %s' HEAD
         } > "$notes_file"
         git tag -f trunk-latest HEAD
         git push -f origin refs/tags/trunk-latest
         if gh release view trunk-latest >/dev/null 2>&1; then
           gh release edit trunk-latest \
-            --title "HyperHLE trunk ($short_sha)" \
+            --title "PixlHLE trunk ($short_sha)" \
             --notes-file "$notes_file" \
             --prerelease \
             --latest=false
-          gh release upload trunk-latest HyperHLE-Reborn.apk --clobber
+          gh release upload trunk-latest PixlHLE.apk --clobber
+          # The in-app updater takes any .apk, so remove the old-named one.
+          gh release delete-asset trunk-latest HyperHLE-Reborn.apk --yes || true
         else
-          gh release create trunk-latest HyperHLE-Reborn.apk \
+          gh release create trunk-latest PixlHLE.apk \
             --target "$GITHUB_SHA" \
-            --title "HyperHLE trunk ($short_sha)" \
+            --title "PixlHLE trunk ($short_sha)" \
             --notes-file "$notes_file" \
             --prerelease \
             --latest=false
         fi
 
   artifact-links:
-    needs: [build-linux, build-android]
+    needs: [build-linux, build-windows, build-android]
     # Also after a failed build, so the builds that did succeed can still be
     # downloaded.
     if: ${{ !cancelled() }}
@@ -497,7 +571,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Checkout HyperHLE
+      - name: Checkout PixlHLE
         uses: actions/checkout@main
         with:
           sparse-checkout: dev-scripts
@@ -508,14 +582,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          WORKFLOW: HyperHLE_release
+          WORKFLOW: PixlHLE_release
           # nightly.link's "latest build" links follow successful push runs,
           # and only trunk builds on push.
           LATEST_BRANCH: ${{ github.event.repository.default_branch }}
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: ./dev-scripts/ci-artifact-links.sh
 
-  check-hyperhle-release:
+  check-pixlhle-release:
     runs-on: ubuntu-latest
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/trunk') ||
@@ -526,23 +600,24 @@ jobs:
       changelog_from: ${{ steps.check.outputs.changelog_from }}
       changelog_limit: ${{ steps.check.outputs.changelog_limit }}
     steps:
-      - name: Checkout HyperHLE
+      - name: Checkout PixlHLE
         uses: actions/checkout@main
         with:
           fetch-depth: 0
           fetch-tags: true
-      - name: Check whether a HyperHLE release is due
+      - name: Check whether a PixlHLE release is due
         id: check
         env:
-          FORCE_HYPERHLE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_hyperhle_release && 'true' || '' }}
+          FORCE_HYPERHLE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_pixlhle_release && 'true' || '' }}
         run: ./dev-scripts/hyperhle-should-release.sh
 
-  publish-hyperhle-release:
-    needs: [check-hyperhle-release, build-linux, build-android]
+  publish-pixlhle-release:
+    needs: [check-pixlhle-release, build-linux, build-windows, build-android]
     if: >-
-      needs.check-hyperhle-release.result == 'success' &&
-      needs.check-hyperhle-release.outputs.should_release == 'true' &&
+      needs.check-pixlhle-release.result == 'success' &&
+      needs.check-pixlhle-release.outputs.should_release == 'true' &&
       needs.build-linux.result == 'success' &&
+      needs.build-windows.result == 'success' &&
       needs.build-android.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -551,28 +626,35 @@ jobs:
       - name: Download Android artifact
         uses: actions/download-artifact@main
         with:
-          name: HyperHLE_Android_AArch64
+          name: PixlHLE_Android_AArch64
           path: artifacts/android
       - name: Download Linux artifact
         uses: actions/download-artifact@main
         with:
-          name: HyperHLE_Linux_x86_64
+          name: PixlHLE_Linux_x86_64
           path: artifacts/linux
+      - name: Download Windows artifact
+        uses: actions/download-artifact@main
+        with:
+          name: PixlHLE_Windows_x86_64
+          path: artifacts/windows
       - name: Package release files
         run: |
           mkdir release
-          cp artifacts/android/HyperHLE-Reborn.apk release/
+          cp artifacts/android/PixlHLE.apk release/
           # upload-artifact drops the executable bit.
-          chmod +x artifacts/linux/HyperHLE
-          (cd artifacts/linux && zip -r ../../release/HyperHLE_Linux_x86_64.zip .)
-      - name: Publish HyperHLE release
+          chmod +x artifacts/linux/PixlHLE
+          (cd artifacts/linux && zip -r ../../release/PixlHLE_Linux_x86_64.zip .)
+          (cd artifacts/windows && zip -r ../../release/PixlHLE_Windows_x86_64.zip .)
+      - name: Publish PixlHLE release
         uses: softprops/action-gh-release@master
         with:
-          tag_name: ${{ needs.check-hyperhle-release.outputs.version }}
+          tag_name: ${{ needs.check-pixlhle-release.outputs.version }}
           # Tag the commit that was built, not whatever trunk points at by now.
           target_commitish: ${{ github.sha }}
-          name: HyperHLE ${{ needs.check-hyperhle-release.outputs.version }}
+          name: PixlHLE ${{ needs.check-pixlhle-release.outputs.version }}
           generate_release_notes: true
           files: |
-            release/HyperHLE-Reborn.apk
-            release/HyperHLE_Linux_x86_64.zip
+            release/PixlHLE.apk
+            release/PixlHLE_Linux_x86_64.zip
+            release/PixlHLE_Windows_x86_64.zip
